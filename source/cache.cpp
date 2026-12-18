@@ -1,8 +1,6 @@
 #include "../header/cache.hpp"
 
-#include <algorithm>
 #include <stdexcept>
-#include <vector>
 
 Cache::Cache()
     : headerNode(new Node()), tailNode(new Node()), elements(0),
@@ -10,6 +8,8 @@ Cache::Cache()
 {
     headerNode->next = tailNode;
     tailNode->previous = headerNode;
+    headerNode->insertionNext = tailNode;
+    tailNode->insertionPrevious = headerNode;
 }
 
 Cache::~Cache()
@@ -58,6 +58,22 @@ void Cache::unlink(Node* node)
     node->previous = nullptr;
 }
 
+void Cache::linkInsertionAfterHeader(Node* node)
+{
+    node->insertionPrevious = headerNode;
+    node->insertionNext = headerNode->insertionNext;
+    headerNode->insertionNext->insertionPrevious = node;
+    headerNode->insertionNext = node;
+}
+
+void Cache::unlinkInsertion(Node* node)
+{
+    node->insertionPrevious->insertionNext = node->insertionNext;
+    node->insertionNext->insertionPrevious = node->insertionPrevious;
+    node->insertionNext = nullptr;
+    node->insertionPrevious = nullptr;
+}
+
 void Cache::moveToFront(Node* node)
 {
     if (headerNode->next == node)
@@ -68,21 +84,13 @@ void Cache::moveToFront(Node* node)
 
 void Cache::restoreInsertionOrder()
 {
-    std::vector<Node*> nodes;
-    nodes.reserve(static_cast<std::size_t>(elements));
-    for (Node* n = headerNode->next; n != tailNode; n = n->next)
-        nodes.push_back(n);
-
-    std::sort(nodes.begin(), nodes.end(), [](const Node* a, const Node* b) {
-        return a->insertOrder > b->insertOrder;
-    });
-
+    // The second list always preserves insertion order, even during LRU use.
     Node* previous = headerNode;
-    for (std::size_t i = 0; i < nodes.size(); ++i)
+    for (Node* node = headerNode->insertionNext; node != tailNode; node = node->insertionNext)
     {
-        previous->next = nodes[i];
-        nodes[i]->previous = previous;
-        previous = nodes[i];
+        previous->next = node;
+        node->previous = previous;
+        previous = node;
     }
     previous->next = tailNode;
     tailNode->previous = previous;
@@ -134,7 +142,8 @@ void Cache::addNewElement(const std::string& key, const std::string& value)
     node->insertOrder = nextInsertOrder++;
 
     index[key] = node;
-    linkAfterHeader(node);              
+    linkAfterHeader(node);
+    linkInsertionAfterHeader(node);
     ++elements;
 }
 
@@ -146,6 +155,7 @@ bool Cache::DelElement(const std::string& key)
 
     Node* node = it->second;
     unlink(node);
+    unlinkInsertion(node);
     index.erase(it);
     delete node;
     --elements;
@@ -160,6 +170,7 @@ std::string Cache::evictVictim()
     Node* victim = tailNode->previous;  
     std::string victimKey = victim->key;
     unlink(victim);
+    unlinkInsertion(victim);
     index.erase(victimKey);
     delete victim;
     --elements;
@@ -177,6 +188,8 @@ void Cache::clear()
     }
     headerNode->next = tailNode;
     tailNode->previous = headerNode;
+    headerNode->insertionNext = tailNode;
+    tailNode->insertionPrevious = headerNode;
     index.clear();
     elements = 0;
 }
@@ -197,7 +210,8 @@ void Cache::setPolicy(policy newPolicy)
 
 bool Cache::checkInvariants() const
 {
-    if (headerNode->previous != nullptr || tailNode->next != nullptr)
+    if (headerNode->previous != nullptr || tailNode->next != nullptr ||
+        headerNode->insertionPrevious != nullptr || tailNode->insertionNext != nullptr)
         return false;
 
     int count = 0;
@@ -219,5 +233,20 @@ bool Cache::checkInvariants() const
     if (tailNode->previous != before)
         return false;
 
-    return count == elements && index.size() == static_cast<std::size_t>(elements);
+    if (count != elements || index.size() != static_cast<std::size_t>(elements))
+        return false;
+
+    int insertionCount = 0;
+    const Node* insertionBefore = headerNode;
+    for (const Node* n = headerNode->insertionNext; n != tailNode; n = n->insertionNext)
+    {
+        if (n == nullptr || n->insertionPrevious != insertionBefore || findNode(n->key) != n)
+            return false;
+        if (insertionBefore != headerNode && insertionBefore->insertOrder <= n->insertOrder)
+            return false;
+        insertionBefore = n;
+        if (++insertionCount > elements)
+            return false;
+    }
+    return insertionCount == elements && tailNode->insertionPrevious == insertionBefore;
 }

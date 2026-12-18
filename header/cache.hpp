@@ -8,6 +8,9 @@ struct Node
 {
     Node* next = nullptr;
     Node* previous = nullptr;
+    // Independent insertion order, retained while the active list follows LRU.
+    Node* insertionNext = nullptr;
+    Node* insertionPrevious = nullptr;
 
     // data
     std::string key;
@@ -21,7 +24,7 @@ enum class policy {FIFO, LRU, ADAPTIVE};
 //   headerNode <-> newest / MRU <-> ... <-> oldest / LRU <-> tailNode
 //
 // headerNode and tailNode are sentinels: they hold no data and are never in
-// the index, so no pointer manipulation needs a null check.
+// the index. Their insertion links also delimit the insertion-order list.
 //
 class Cache
 {
@@ -68,6 +71,8 @@ class Cache
         Node* findNode(const std::string& key) const;
         void linkAfterHeader(Node* node);   
         void unlink(Node* node);
+        void linkInsertionAfterHeader(Node* node);
+        void unlinkInsertion(Node* node);
         void moveToFront(Node* node);
         void restoreInsertionOrder();
 };

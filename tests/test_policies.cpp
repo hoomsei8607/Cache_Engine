@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -237,6 +238,32 @@ static void test_failed_get_does_not_reorder()
     CHECK_EQ(order(e.cache), std::string("A,B,C"));
     CHECK_EQ(e.ctl.getMisses(), 1);
     CHECK_EQ(e.cache.getCurrentCount(), 3);              // an interactive miss inserts nothing
+}
+
+static void test_capacity_resize()
+{
+    Env e(5, policy::FIFO);
+    e.put("A"); e.put("B"); e.put("C"); e.put("D"); e.put("E");
+    e.ctl.changeCacheCapacity(2, e.cache);
+    CHECK_EQ(e.ctl.getCapacity(), 2);
+    CHECK_EQ(e.cache.getCurrentCount(), 2);
+    CHECK_EQ(order(e.cache), std::string("D,E"));
+    CHECK_EQ(e.ctl.getEvictions(), 3);
+    CHECK_EQ(e.put("F"), std::string("D"));
+    bool rejected = false;
+    try { e.ctl.changeCacheCapacity(0, e.cache); }
+    catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);
+    CHECK_EQ(e.ctl.getCapacity(), 2);
+    CHECK(e.cache.checkInvariants());
+
+    Env lru(4, policy::LRU);
+    lru.put("A"); lru.put("B"); lru.put("C"); lru.put("D");
+    CHECK(lru.get("A"));
+    lru.ctl.changeCacheCapacity(2, lru.cache);
+    CHECK_EQ(order(lru.cache), std::string("D,A"));
+    CHECK_EQ(lru.ctl.getEvictions(), 2);
+    CHECK(lru.cache.checkInvariants());
 }
 
 static void test_remove()
@@ -700,6 +727,9 @@ static void test_parser_pdf_session()
     CHECK_EQ(cache.getCurrentCount(), 0);
     CHECK_EQ(runLine(c, cache, "MODE ADAPTIVE"), std::string("Mode: ADAPTIVE (active policy: LRU)\n"));
     CHECK(c.isAdaptiveMode());
+    const std::string utf8Key = "\xD8\xA7";  // UTF-8 bytes for a Persian letter
+    CHECK_EQ(runLine(c, cache, "PUT " + utf8Key + " value"), std::string("OK\n"));
+    CHECK_EQ(runLine(c, cache, "GET " + utf8Key), std::string("HIT: value\n"));
     CHECK_EQ(runLine(c, cache, "exit"), std::string(""));
 }
 
@@ -847,6 +877,7 @@ static void test_compare_is_fair_and_isolated()
     CHECK(out1.find("FIFO") != std::string::npos);
     CHECK(out1.find("LRU") != std::string::npos);
     CHECK(out1.find("ADAPTIVE") != std::string::npos);
+    CHECK(out1.find("Evaluations") != std::string::npos);
     CHECK_EQ(c.getHits(), hitsBefore);                            // the main cache and stats are untouched
     CHECK_EQ(c.getMisses(), missesBefore);
     CHECK_EQ(order(cache), std::string("X"));
@@ -955,8 +986,15 @@ static void test_seed_command()
     CHECK(parserThrows(c, cache, "SEED 1 0"));
     CHECK(parserThrows(c, cache, "SEED 1 10 5 SAVE"));
     CHECK(parserThrows(c, cache, "SEED 1 10 5 junk"));
+    CHECK(parserThrows(c, cache, "SEED 1 10 5 SAVE ."));
     CHECK_EQ(c.getSeed(), seedNow);
     CHECK_EQ(c.getLastGeneratedWorkload().size(), sizeNow);
+
+    // Default workload sizes must not overflow for a large valid capacity.
+    runLine(c, cache, "CREATE " + std::to_string(std::numeric_limits<int>::max()));
+    CHECK(runLine(c, cache, "SEED 0 1").find("over 5000000 keys") != std::string::npos);
+    CHECK_EQ(c.getLastGeneratedWorkload().size(), static_cast<std::size_t>(1));
+    CHECK(runLine(c, cache, "COMPARE hot").find("5000000 keys") != std::string::npos);
 }
 
 int main()
@@ -966,6 +1004,7 @@ int main()
         { "LRU spec example", test_lru_spec_example },
         { "PUT on existing key", test_put_on_existing_key },
         { "failed GET does not reorder", test_failed_get_does_not_reorder },
+        { "capacity resize", test_capacity_resize },
         { "REMOVE", test_remove },
         { "policy switch keeps each policy exact", test_policy_switch_keeps_each_policy_exact },
         { "CREATE validation / commands", test_create_validation_and_commands },

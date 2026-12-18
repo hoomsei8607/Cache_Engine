@@ -42,7 +42,7 @@ class Controller
 
         void testChangingPolicy(Cache& cacheObj); 
 
-        void changeCacheCapacity(int newCapacity);
+        void changeCacheCapacity(int newCapacity, Cache& cacheObj);
 
 
         bool processPut(Cache& cacheObj, const std::string& key, const std::string& value,

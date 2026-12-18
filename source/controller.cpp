@@ -65,6 +65,11 @@ namespace
 
     const int kMaxWorkloadNumber = 5000000;   // sanity limit for keys / requests typed by the user
 
+    int boundedWorkloadDefault(long long value)
+    {
+        return static_cast<int>(std::max(1LL, std::min(value, static_cast<long long>(kMaxWorkloadNumber))));
+    }
+
     std::vector<std::string> splitWords(const std::string& text)
     {
         std::vector<std::string> words;
@@ -157,10 +162,15 @@ void Controller::resetStatistics()
     requestsLeftTillTest = rollingWindowSize;
 }
 
-void Controller::changeCacheCapacity(int newCapacity)
+void Controller::changeCacheCapacity(int newCapacity, Cache& cacheObj)
 {
     if (newCapacity <= 0)
         throw std::runtime_error("capacity must be a positive integer");
+    while (cacheObj.getCurrentCount() > newCapacity)
+    {
+        cacheObj.evictVictim();
+        ++removeCount;
+    }
     cacheCapacity = newCapacity;
 }
 
@@ -348,8 +358,8 @@ void Controller::handleCreateCommand(const std::string& inputCommand, Cache& cac
     if (!parsePositiveInt(argumentsOf(inputCommand), capacity))
         throw std::runtime_error("invalid capacity: usage CREATE <positive integer>");
 
-    changeCacheCapacity(capacity);
     cacheObj.clear();           // the active policy / mode is kept
+    changeCacheCapacity(capacity, cacheObj);
     resetStatistics();          // a new cache starts from zero
     std::cout << "OK: cache created with capacity " << capacity << "\n";
 }
@@ -540,7 +550,7 @@ RunSummary Controller::runOnFreshCache(policy mode, const Workload& workload) co
 
     Controller fresh;
     Cache cache;                                    // empty, FIFO (so ADAPTIVE also starts as FIFO)
-    fresh.changeCacheCapacity(cacheCapacity);
+    fresh.changeCacheCapacity(cacheCapacity, cache);
     fresh.setAdaptiveParameters(rollingWindowSize, testingFreq);
     fresh.applyMode(cache, mode);
     return fresh.runWorkload(cache, workload);
@@ -581,7 +591,7 @@ Workload Controller::buildWorkload(const std::string& args, std::string& label) 
 
     if (name == "hot")
     {
-        const int defaults[3] = { std::max(capacity + 1, capacity + capacity / 2), 2000, 0 };
+        const int defaults[3] = { boundedWorkloadDefault(std::max(1LL + capacity, capacity + capacity / 2LL)), 2000, 0 };
         readNumbers(2, defaults);
         text << "hot (" << values[0] << " keys, " << values[1] << " requests, seed " << currentSeed << ")";
         label = text.str();
@@ -597,7 +607,7 @@ Workload Controller::buildWorkload(const std::string& args, std::string& label) 
     }
     if (name == "hotscan")
     {
-        const int defaults[3] = { std::max(1, capacity / 2), 4 * capacity, 200 };
+        const int defaults[3] = { boundedWorkloadDefault(capacity / 2), boundedWorkloadDefault(4LL * capacity), 200 };
         readNumbers(3, defaults);
         text << "hotscan (hot " << values[0] << " keys x " << values[2] << " requests, scan " << values[1]
              << " keys, hot again; seed " << currentSeed << ")";
@@ -606,7 +616,7 @@ Workload Controller::buildWorkload(const std::string& args, std::string& label) 
     }
     if (name == "changing")
     {
-        const int defaults[3] = { capacity, 2000, 500 };
+        const int defaults[3] = { boundedWorkloadDefault(capacity), 2000, 500 };
         readNumbers(3, defaults);
         text << "changing (" << values[0] << " keys per hot set, " << values[1] << " requests, phase "
              << values[2] << ", seed " << currentSeed << ")";
@@ -682,7 +692,8 @@ void Controller::handleCompareCommand(const std::string& inputCommand, Cache& ca
                   << "; every policy starts from an empty cache (ADAPTIVE starts as FIFO)\n";
         std::cout << std::left << std::setw(10) << "Policy" << std::right << std::setw(10) << "Requests"
                   << std::setw(8) << "Hits" << std::setw(8) << "Misses" << std::setw(10) << "Hit rate"
-                  << std::setw(11) << "Evictions" << std::setw(10) << "Switches" << "\n";
+                  << std::setw(11) << "Evictions" << std::setw(10) << "Switches"
+                  << std::setw(12) << "Evaluations" << "\n";
         for (int m = 0; m < 3; ++m)
         {
             std::cout << std::left << std::setw(10) << policyName(modes[m]) << std::right
@@ -690,9 +701,9 @@ void Controller::handleCompareCommand(const std::string& inputCommand, Cache& ca
                       << std::setw(8) << results[m].misses << std::setw(10) << hitRateText(results[m])
                       << std::setw(11) << results[m].evictions << std::setw(10);
             if (modes[m] == policy::ADAPTIVE)
-                std::cout << results[m].policySwitches;
+                std::cout << results[m].policySwitches << std::setw(12) << results[m].evaluations;
             else
-                std::cout << "N/A";
+                std::cout << "N/A" << std::setw(12) << "N/A";
             std::cout << "\n";
         }
 
@@ -732,7 +743,7 @@ void Controller::handleSeedCommand(const std::string& inputCommand, Cache& cache
         throw std::runtime_error(std::string("invalid seed (use a non-negative integer); ") + usage);
 
     int length = 200;
-    int keys = cacheCapacity > 0 ? std::max(2, 2 * cacheCapacity) : 12;
+    int keys = cacheCapacity > 0 ? boundedWorkloadDefault(std::max(2LL, 2LL * cacheCapacity)) : 12;
     std::size_t i = 1;
     int* numbers[2] = { &length, &keys };
     for (int n = 0; n < 2 && i < words.size() && lowerCase(words[i]) != "save"; ++n, ++i)
@@ -749,10 +760,11 @@ void Controller::handleSeedCommand(const std::string& inputCommand, Cache& cache
     }
 
     // everything is validated: only now change the state
-    currentSeed = seed;
-    lastGeneratedWorkload = WorkloadGenerator::repeatedHotSet(keys, length, seed);
+    Workload generated = WorkloadGenerator::repeatedHotSet(keys, length, seed);
     if (!savePath.empty())
-        WorkloadGenerator::toFile(lastGeneratedWorkload, savePath);
+        WorkloadGenerator::toFile(generated, savePath);
+    currentSeed = seed;
+    lastGeneratedWorkload.swap(generated);
 
     std::cout << "OK: seed " << seed << "; generated " << length << " GETs over " << keys << " keys (A.."
               << WorkloadGenerator::keyName(keys - 1) << "), stored as 'last'";

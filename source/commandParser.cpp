@@ -12,7 +12,7 @@ void commandparser(const string& cmd, Controller& ctl, Cache& cache)
     string command = "";
     size_t i = 0;
     skipWhiteSpace(cmd, i);   // leading blanks before the command word
-    for (; i < cmd.size() && !isspace(cmd[i]); i++)
+    for (; i < cmd.size() && !isspace(static_cast<unsigned char>(cmd[i])); i++)
     {
         command += tolower(static_cast<unsigned char>(cmd[i]));
     }
@@ -49,7 +49,7 @@ void commandparser(const string& cmd, Controller& ctl, Cache& cache)
     else if(command == "mode")
     {
         command = "";
-        for (; i < cmd.size() && !isspace(cmd[i]); i++)
+        for (; i < cmd.size() && !isspace(static_cast<unsigned char>(cmd[i])); i++)
         {
             command += tolower(static_cast<unsigned char>(cmd[i]));
         }
@@ -99,7 +99,7 @@ void commandparser(const string& cmd, Controller& ctl, Cache& cache)
 
 void skipWhiteSpace(const string& cmd, size_t& i)
 {
-    while(i < cmd.size() && isspace(cmd[i]))
+    while(i < cmd.size() && isspace(static_cast<unsigned char>(cmd[i])))
         i++;
 }
 
