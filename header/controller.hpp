@@ -1,8 +1,24 @@
 #ifndef CACHE_ENGINE_CONTROLLER_HPP
 #define CACHE_ENGINE_CONTROLLER_HPP
 
+#include <cstdint>
 #include <string>
 #include "cache.hpp"
+#include "workload.hpp"
+
+// Result of running one workload (all numbers are for that run only).
+struct RunSummary
+{
+    int requests = 0;
+    int gets = 0;
+    int puts = 0;
+    int removes = 0;
+    int hits = 0;
+    int misses = 0;
+    int evictions = 0;
+    int policySwitches = 0;
+    int evaluations = 0;
+};
 
 class Controller
 {
@@ -19,9 +35,9 @@ class Controller
         void handleDisplayCommand(const std::string& inputCommand, Cache& cacheObj);
         void handleStatsCommand(const std::string& inputCommand, Cache& cacheObj);
         void handleModeCommand(const std::string& inputCommand, Cache& cacheObj, policy chosenPolicy);
-        void handleReplayCommand(const std::string& inputCommand, Cache& cacheObj);   // not implemented yet
-        void handleCompareCommand(const std::string& inputCommand, Cache& cacheObj);  // not implemented yet
-        void handleSeedCommand(const std::string& inputCommand, Cache& cacheObj);     // not implemented yet
+        void handleReplayCommand(const std::string& inputCommand, Cache& cacheObj);   
+        void handleCompareCommand(const std::string& inputCommand, Cache& cacheObj);
+        void handleSeedCommand(const std::string& inputCommand, Cache& cacheObj);
         void handleClearCommand(const std::string& inputCommand, Cache& cacheObj);
 
         void testChangingPolicy(Cache& cacheObj); 
@@ -36,6 +52,17 @@ class Controller
                         std::string* valueOut = nullptr);
 
         void setAdaptiveParameters(int windowSize, int evaluationInterval);
+
+        // Runs the requests in order on cacheObj (GET is read-through: a miss loads the key,
+        // exactly like the shadow caches). Returns the deltas of this run only.
+        RunSummary runWorkload(Cache& cacheObj, const Workload& workload);
+
+        // Runs the workload on a brand-new Controller + Cache (same capacity, W and E,
+        // empty start) with the given mode. This object is not modified.
+        RunSummary runOnFreshCache(policy mode, const Workload& workload) const;
+
+        std::uint64_t getSeed() const;
+        const Workload& getLastGeneratedWorkload() const;
 
         int getHits() const;
         int getMisses() const;
@@ -75,7 +102,14 @@ class Controller
         int lastLruHits = 0;
         int lastEvaluatedRequests = 0;
 
+        // workloads: SEED sets the seed of the built-in generators and stores the last generated sequence
+        std::uint64_t currentSeed = 1;
+        Workload lastGeneratedWorkload;
+
         void requireCreated() const;
+        void applyMode(Cache& cacheObj, policy chosenPolicy);
+        // "hot [..]", "scan [..]", "hotscan [..]", "changing [..]", "last" or a workload file path
+        Workload buildWorkload(const std::string& args, std::string& label) const;
         void resetStatistics();
         bool insertNewKey(Cache& cacheObj, const std::string& key, const std::string& value,
                           std::string& evictedKey);

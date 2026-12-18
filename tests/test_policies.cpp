@@ -1,11 +1,14 @@
 // Automated tests for FIFO, LRU and the adaptive policy.
 // Build and run with:  make test
 #include "../header/cache.hpp"
+#include "../header/commandParser.hpp"
 #include "../header/controller.hpp"
 #include "../header/workload.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -653,6 +656,309 @@ static void test_workload_smoke()
         }
 }
 
+
+// ============================================================ Phase 2 + 3 tests
+
+static std::string runLine(Controller& c, Cache& cache, const std::string& line)
+{
+    return captureOutput([&] { commandparser(line, c, cache); });
+}
+
+static bool parserThrows(Controller& c, Cache& cache, const std::string& line)
+{
+    try { runLine(c, cache, line); }
+    catch (const std::runtime_error&) { return true; }
+    return false;
+}
+
+static std::vector<std::string> keysOf(const Workload& w)
+{
+    std::vector<std::string> keys;
+    for (std::size_t i = 0; i < w.size(); ++i) keys.push_back(w[i].key);
+    return keys;
+}
+
+// The sample REPL session of the project PDF (page 25), typed through the parser.
+static void test_parser_pdf_session()
+{
+    Controller c;
+    Cache cache;
+    CHECK_EQ(runLine(c, cache, "MODE LRU"), std::string("Mode: LRU\n"));
+    CHECK_EQ(runLine(c, cache, "create 3"), std::string("OK: cache created with capacity 3\n"));
+    CHECK_EQ(runLine(c, cache, "PUT A 1"), std::string("OK\n"));
+    CHECK_EQ(runLine(c, cache, "PUT B 2"), std::string("OK\n"));
+    CHECK_EQ(runLine(c, cache, "  PUT C 3  "), std::string("OK\n"));      // blanks around the line
+    CHECK_EQ(runLine(c, cache, "GET A"), std::string("HIT: 1\n"));
+    CHECK_EQ(runLine(c, cache, "PUT D 4"), std::string("OK  (evicted B)\n"));
+    CHECK_EQ(order(cache), std::string("C,A,D"));
+    CHECK_EQ(runLine(c, cache, "GET Z"), std::string("MISS: key not found\n"));
+    CHECK_EQ(runLine(c, cache, "REMOVE Z"), std::string("NOT PRESENT (no change)\n"));
+    const std::string stats = runLine(c, cache, "STATS");
+    CHECK(stats.find("Mode: LRU") != std::string::npos);
+    CHECK(stats.find("Hits: 1  Misses: 1  Hit rate: 50.00%") != std::string::npos);
+    CHECK(runLine(c, cache, "CLEAR").find("cleared 3") != std::string::npos);
+    CHECK_EQ(cache.getCurrentCount(), 0);
+    CHECK_EQ(runLine(c, cache, "MODE ADAPTIVE"), std::string("Mode: ADAPTIVE (active policy: LRU)\n"));
+    CHECK(c.isAdaptiveMode());
+    CHECK_EQ(runLine(c, cache, "exit"), std::string(""));
+}
+
+static void test_parser_errors()
+{
+    Controller c;
+    Cache cache;
+    CHECK(parserThrows(c, cache, "FLY A"));
+    CHECK(parserThrows(c, cache, "MODE"));
+    CHECK(parserThrows(c, cache, "MODE XYZ"));
+    CHECK(parserThrows(c, cache, "MODE LRU now"));
+    CHECK(parserThrows(c, cache, "STATS extra"));
+    CHECK(parserThrows(c, cache, "DISPLAY extra"));
+    CHECK(parserThrows(c, cache, "CLEAR extra"));
+    CHECK(parserThrows(c, cache, "EXIT now"));
+    CHECK(parserThrows(c, cache, "PUT A 1"));       // before CREATE
+    CHECK(parserThrows(c, cache, "CREATE 0"));
+    CHECK(parserThrows(c, cache, "COMPARE hot"));   // before CREATE
+    CHECK(parserThrows(c, cache, "REPLAY hot"));    // before CREATE
+}
+
+static void test_hot_scan_hot_generator()
+{
+    const Workload w = WorkloadGenerator::hotScanHot(3, 10, 5, 9);
+    CHECK_EQ(w.size(), static_cast<std::size_t>(25));
+    for (std::size_t i = 0; i < 10; ++i)      CHECK(w[i].key == "A" || w[i].key == "B" || w[i].key == "C");
+    const char* scan[5] = { "D", "E", "F", "G", "H" };
+    for (std::size_t i = 0; i < 5; ++i)       CHECK_EQ(w[10 + i].key, std::string(scan[i]));   // new keys, in order
+    for (std::size_t i = 15; i < 25; ++i)     CHECK(w[i].key == "A" || w[i].key == "B" || w[i].key == "C");
+    CHECK(keysOf(w) == keysOf(WorkloadGenerator::hotScanHot(3, 10, 5, 9)));                   // deterministic
+}
+
+static void test_workload_file_roundtrip_and_errors()
+{
+    const std::string path = "test_workload_tmp.txt";
+    {
+        std::ofstream out(path.c_str());
+        out << "# comment\n\nget A\nPUT B hello world\n  REMOVE   A  \nGET B\n";
+    }
+    const Workload w = WorkloadGenerator::fromFile(path);
+    CHECK_EQ(w.size(), static_cast<std::size_t>(4));
+    CHECK(w[0].type == RequestType::GET && w[0].key == "A");
+    CHECK(w[1].type == RequestType::PUT && w[1].key == "B" && w[1].value == "hello world");
+    CHECK(w[2].type == RequestType::REMOVE && w[2].key == "A");
+    CHECK(w[3].type == RequestType::GET && w[3].key == "B");
+
+    WorkloadGenerator::toFile(w, path);
+    const Workload again = WorkloadGenerator::fromFile(path);
+    CHECK_EQ(again.size(), w.size());
+    for (std::size_t i = 0; i < w.size() && i < again.size(); ++i)
+        CHECK(again[i].type == w[i].type && again[i].key == w[i].key && again[i].value == w[i].value);
+
+    const char* bad[] = { "FLY A\n", "GET\n", "PUT A\n", "GET A B\n", "REMOVE A x\n" };
+    for (int i = 0; i < 5; ++i)
+    {
+        { std::ofstream out(path.c_str()); out << "GET OK\n" << bad[i]; }
+        bool threw = false;
+        try { WorkloadGenerator::fromFile(path); }
+        catch (const std::runtime_error& e) { threw = std::string(e.what()).find(":2:") != std::string::npos; }
+        CHECK(threw);                                // the message names the file and line 2
+    }
+    std::remove(path.c_str());
+    bool missing = false;
+    try { WorkloadGenerator::fromFile("no_such_workload_file.txt"); } catch (const std::runtime_error&) { missing = true; }
+    CHECK(missing);
+}
+
+// runWorkload / runOnFreshCache must agree with the naive reference model for FIFO and LRU.
+static void test_run_workload_matches_reference()
+{
+    const Workload loads[] = {
+        WorkloadGenerator::repeatedHotSet(7, 500, 3),
+        WorkloadGenerator::sequentialScan(100),
+        WorkloadGenerator::changingHotSet(4, 500, 100, 3),
+        WorkloadGenerator::hotScanHot(3, 80, 20, 3)
+    };
+    for (int w = 0; w < 4; ++w)
+    {
+        const std::vector<std::string> keys = keysOf(loads[w]);
+        const policy fixed[2] = { policy::FIFO, policy::LRU };
+        for (int m = 0; m < 2; ++m)
+        {
+            Env e(5, fixed[m]);
+            const RunSummary run = e.ctl.runWorkload(e.cache, loads[w]);
+            const int expectedHits = naiveHits(fixed[m], 5, keys);
+            CHECK_EQ(run.hits, expectedHits);
+            CHECK_EQ(run.misses, static_cast<int>(keys.size()) - expectedHits);
+            CHECK_EQ(run.requests, static_cast<int>(keys.size()));
+            CHECK_EQ(run.policySwitches, 0);
+            CHECK(e.cache.checkInvariants());
+
+            const RunSummary fresh = e.ctl.runOnFreshCache(fixed[m], loads[w]);   // same numbers from scratch
+            CHECK_EQ(fresh.hits, expectedHits);
+            CHECK_EQ(fresh.evictions, run.evictions);
+        }
+    }
+}
+
+static void test_run_workload_mixed_requests_and_deltas()
+{
+    Env e(2, policy::LRU);
+    Workload w;
+    const char* kinds[] = { "PUT", "PUT", "GET", "PUT", "REMOVE", "GET", "GET" };
+    const char* keys[]  = { "A",   "B",   "A",   "C",   "A",      "A",   "C" };
+    for (int i = 0; i < 7; ++i)
+    {
+        WorkloadRequest r;
+        r.type = std::string(kinds[i]) == "GET" ? RequestType::GET
+               : std::string(kinds[i]) == "PUT" ? RequestType::PUT : RequestType::REMOVE;
+        r.key = keys[i];
+        r.value = "v";
+        w.push_back(r);
+    }
+    // A,B stored; GET A hit (LRU: A is MRU); PUT C evicts B; REMOVE A; GET A miss -> read-through loads A (evicts nothing: C only); GET C hit
+    const RunSummary run = e.ctl.runWorkload(e.cache, w);
+    CHECK_EQ(run.requests, 7);
+    CHECK_EQ(run.gets, 3);
+    CHECK_EQ(run.puts, 3);
+    CHECK_EQ(run.removes, 1);
+    CHECK_EQ(run.hits, 2);
+    CHECK_EQ(run.misses, 1);
+    CHECK_EQ(run.evictions, 1);                     // only the eviction of B; REMOVE is not an eviction
+    CHECK_EQ(order(e.cache), std::string("A,C"));
+
+    const RunSummary second = e.ctl.runWorkload(e.cache, w);   // deltas: not cumulative
+    CHECK_EQ(second.requests, 7);
+    CHECK_EQ(e.ctl.getHits(), run.hits + second.hits);
+    CHECK_EQ(e.ctl.getEvictions(), run.evictions + second.evictions);
+    CHECK(e.cache.checkInvariants());
+}
+
+static void test_compare_is_fair_and_isolated()
+{
+    Controller c;
+    Cache cache;
+    runLine(c, cache, "CREATE 4");
+    runLine(c, cache, "PUT X 1");
+    runLine(c, cache, "GET X");
+    const int hitsBefore = c.getHits();
+    const int missesBefore = c.getMisses();
+
+    const std::string out1 = runLine(c, cache, "COMPARE hot 6 300");
+    const std::string out2 = runLine(c, cache, "COMPARE hot 6 300");
+    CHECK_EQ(out1, out2);                                         // reproducible
+    CHECK(out1.find("FIFO") != std::string::npos);
+    CHECK(out1.find("LRU") != std::string::npos);
+    CHECK(out1.find("ADAPTIVE") != std::string::npos);
+    CHECK_EQ(c.getHits(), hitsBefore);                            // the main cache and stats are untouched
+    CHECK_EQ(c.getMisses(), missesBefore);
+    CHECK_EQ(order(cache), std::string("X"));
+
+    // adaptive run through COMPARE == the same workload on an adaptive Env with the same (W, E)
+    const Workload w = WorkloadGenerator::repeatedHotSet(6, 300, c.getSeed());
+    Env adaptive(4, policy::FIFO);
+    adaptive.ctl.setAdaptiveParameters(100, 25);
+    adaptive.setMode(policy::ADAPTIVE);
+    const RunSummary expected = adaptive.ctl.runWorkload(adaptive.cache, w);
+    const RunSummary viaCompare = c.runOnFreshCache(policy::ADAPTIVE, w);
+    CHECK_EQ(viaCompare.hits, expected.hits);
+    CHECK_EQ(viaCompare.policySwitches, expected.policySwitches);
+    CHECK_EQ(viaCompare.evictions, expected.evictions);
+
+    CHECK(runLine(c, cache, "COMPARE all").find("COMPARE changing") != std::string::npos);
+    CHECK(parserThrows(c, cache, "COMPARE"));
+    CHECK(parserThrows(c, cache, "COMPARE hot 0"));
+    CHECK(parserThrows(c, cache, "COMPARE hot 1 2 3"));
+    CHECK(parserThrows(c, cache, "COMPARE last"));                // nothing generated yet
+}
+
+// The recency-friendly sequence from the spec makes LRU beat FIFO, and COMPARE reports it.
+static void test_compare_reports_best_policy()
+{
+    const std::string path = "test_compare_tmp.txt";
+    {
+        std::ofstream out(path.c_str());
+        for (int i = 0; i < 20; ++i)      // A is re-used constantly, B/C/D/E stream through
+        {
+            out << "GET A\n";
+            out << "GET " << static_cast<char>('B' + i % 4) << "\n";
+        }
+    }
+    Controller c;
+    Cache cache;
+    runLine(c, cache, "CREATE 3");
+    const std::string out = runLine(c, cache, "COMPARE " + path);
+    std::remove(path.c_str());
+    CHECK(out.find("Best hit rate: LRU") != std::string::npos);
+}
+
+static void test_replay_command()
+{
+    Controller c;
+    Cache cache;
+    runLine(c, cache, "CREATE 3");
+    runLine(c, cache, "MODE LRU");
+    const std::string out = runLine(c, cache, "REPLAY scan 10");
+    CHECK(out.find("Requests: 10 (GET 10, PUT 0, REMOVE 0)") != std::string::npos);
+    CHECK(out.find("Hits: 0  Misses: 10  Hit rate: 0.00%  Evictions: 7") != std::string::npos);
+    CHECK(out.find("Policy switches: N/A") != std::string::npos);
+    CHECK_EQ(cache.getCurrentCount(), 3);
+
+    const std::string again = runLine(c, cache, "REPLAY scan 10");   // per-run numbers, not cumulative
+    CHECK(again.find("Misses: 10") != std::string::npos);
+    CHECK_EQ(c.getMisses(), 20);
+
+    runLine(c, cache, "MODE ADAPTIVE");
+    CHECK(runLine(c, cache, "REPLAY hot 4 300").find("Policy switches:") != std::string::npos);
+    CHECK(cache.checkInvariants());
+}
+
+static void test_seed_command()
+{
+    Controller c;
+    Cache cache;
+    runLine(c, cache, "CREATE 4");
+    CHECK(runLine(c, cache, "SEED 42 50 6").find("seed 42; generated 50 GETs over 6 keys (A..F)") != std::string::npos);
+    const Workload first = c.getLastGeneratedWorkload();
+    CHECK_EQ(first.size(), static_cast<std::size_t>(50));
+    for (std::size_t i = 0; i < first.size(); ++i)
+        CHECK(first[i].type == RequestType::GET && first[i].key.size() == 1 && first[i].key[0] >= 'A' && first[i].key[0] <= 'F');
+    CHECK_EQ(c.getSeed(), static_cast<std::uint64_t>(42));
+
+    runLine(c, cache, "SEED 42 50 6");                              // same seed -> same sequence
+    CHECK(keysOf(c.getLastGeneratedWorkload()) == keysOf(first));
+    runLine(c, cache, "SEED 43 50 6");                              // other seed -> other sequence
+    CHECK(keysOf(c.getLastGeneratedWorkload()) != keysOf(first));
+
+    // SAVE + REPLAY of the file gives the same numbers as REPLAY last
+    const std::string path = "test_seed_tmp.txt";
+    runLine(c, cache, "SEED 7 120 9 SAVE " + path);
+    CHECK(keysOf(WorkloadGenerator::fromFile(path)) == keysOf(c.getLastGeneratedWorkload()));
+    runLine(c, cache, "MODE LRU");
+    const std::string viaLast = runLine(c, cache, "REPLAY last");
+    runLine(c, cache, "CREATE 4");
+    const std::string viaFile = runLine(c, cache, "REPLAY " + path);
+    std::remove(path.c_str());
+    const std::string statsLast = viaLast.substr(viaLast.find("Requests:"));
+    const std::string statsFile = viaFile.substr(viaFile.find("Requests:"));
+    CHECK_EQ(statsLast, statsFile);
+
+    // the seed also drives the built-in workloads: same seed -> same COMPARE table
+    runLine(c, cache, "SEED 5");
+    const std::string t1 = runLine(c, cache, "COMPARE hot");
+    runLine(c, cache, "SEED 5");
+    CHECK_EQ(runLine(c, cache, "COMPARE hot"), t1);
+
+    // bad input changes nothing
+    const std::uint64_t seedNow = c.getSeed();
+    const std::size_t sizeNow = c.getLastGeneratedWorkload().size();
+    CHECK(parserThrows(c, cache, "SEED"));
+    CHECK(parserThrows(c, cache, "SEED abc"));
+    CHECK(parserThrows(c, cache, "SEED -1"));
+    CHECK(parserThrows(c, cache, "SEED 1 0"));
+    CHECK(parserThrows(c, cache, "SEED 1 10 5 SAVE"));
+    CHECK(parserThrows(c, cache, "SEED 1 10 5 junk"));
+    CHECK_EQ(c.getSeed(), seedNow);
+    CHECK_EQ(c.getLastGeneratedWorkload().size(), sizeNow);
+}
+
 int main()
 {
     struct { const char* name; void (*fn)(); } tests[] = {
@@ -674,6 +980,16 @@ int main()
         { "fixed modes never switch", test_fixed_modes_never_switch },
         { "adaptive parameter validation", test_adaptive_parameter_validation },
         { "workload smoke test", test_workload_smoke },
+        { "parser: PDF sample session", test_parser_pdf_session },
+        { "parser: errors", test_parser_errors },
+        { "hot -> scan -> hot generator", test_hot_scan_hot_generator },
+        { "workload files (GET/PUT/REMOVE)", test_workload_file_roundtrip_and_errors },
+        { "runWorkload vs reference model", test_run_workload_matches_reference },
+        { "runWorkload mixed requests + deltas", test_run_workload_mixed_requests_and_deltas },
+        { "COMPARE fair + isolated", test_compare_is_fair_and_isolated },
+        { "COMPARE reports best policy", test_compare_reports_best_policy },
+        { "REPLAY", test_replay_command },
+        { "SEED", test_seed_command },
     };
 
     for (std::size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i)
