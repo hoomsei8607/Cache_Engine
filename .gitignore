@@ -2,3 +2,6 @@ run_tests
 cache_engine
 run_tests.exe
 cache_engine.exe
+generate_workloads
+generate_workloads.exe
+examples/generated/

@@ -1,6 +1,6 @@
 // Interactive command line of the Adaptive Cache Engine.
 //   make run        -> type commands (CREATE 3, PUT A 1, GET A, ...), EXIT to quit
-//   ./cache < file  -> also works with piped input
+//   ./cache_engine < file  -> also works with piped input
 #include <cctype>
 #include <iostream>
 #include <string>
