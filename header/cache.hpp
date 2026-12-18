@@ -1,31 +1,75 @@
+#ifndef CACHE_ENGINE_CACHE_HPP
+#define CACHE_ENGINE_CACHE_HPP
+
+#include <string>
+#include <unordered_map>
+
 struct Node
 {
-    Node* next;
-    Node* previous;
-    //data
+    Node* next = nullptr;
+    Node* previous = nullptr;
+
+    // data
+    std::string key;
+    std::string value;
+
+    unsigned long long insertOrder = 0;
 };
 
 enum class policy {FIFO, LRU, ADAPTIVE};
 
+//   headerNode <-> newest / MRU <-> ... <-> oldest / LRU <-> tailNode
+//
+// headerNode and tailNode are sentinels: they hold no data and are never in
+// the index, so no pointer manipulation needs a null check.
+//
 class Cache
 {
     public:
         Cache();
 
-        Node* getHeaderNode();
-        Node* getTailNode();
-        int getCurrentCount();
-        bool doesKeyExit();
+        Node* getHeaderNode() const;   // sentinel in front of the newest / MRU entry
+        Node* getTailNode() const;     // sentinel behind the oldest / LRU entry
+        int getCurrentCount() const;
+        bool doesKeyExit(const std::string& key) const;   
 
-        void changeKeysValue();
-        void makeNodeHighProiority();
-        void addNewElement();
-        void DelElement();
+        bool getKeysValue(const std::string& key, std::string& value);
+
+        void changeKeysValue(const std::string& key, const std::string& value);
+
+        void makeNodeHighProiority(const std::string& key);
+
+        void addNewElement(const std::string& key, const std::string& value);
+
+        bool DelElement(const std::string& key);
+
+        std::string evictVictim();
+
+        void clear();                       
+
+        policy getPolicy() const;
+        void setPolicy(policy newPolicy);
+
+        bool checkInvariants() const;       // used by the automated tests
+
         ~Cache();
+        Cache(const Cache&) = delete;
+        Cache& operator=(const Cache&) = delete;
 
     private:
         Node* headerNode;
         Node* tailNode;
         int elements;
         policy curpolicy;
+
+        std::unordered_map<std::string, Node*> index;   
+        unsigned long long nextInsertOrder;
+
+        Node* findNode(const std::string& key) const;
+        void linkAfterHeader(Node* node);   
+        void unlink(Node* node);
+        void moveToFront(Node* node);
+        void restoreInsertionOrder();
 };
+
+#endif
