@@ -10,7 +10,7 @@ enum class policy {FIFO, LRU, ADAPTIVE};
 class Cache
 {
     public:
-        Cache(int capacity);
+        Cache();
 
         Node* getHeaderNode();
         Node* getTailNode();
